@@ -23,4 +23,4 @@ COPY --from=frontend-builder /app/frontend/dist ./static
 
 EXPOSE 3000
 
-CMD ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "3000"]
+CMD ["sh", "-c", "uvicorn backend.app.main:app --host 0.0.0.0 --port ${PORT:-3000}"]
