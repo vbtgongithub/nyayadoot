@@ -6,15 +6,10 @@ services:
     container_name: nyayadoot-app
     ports:
       - "3000:3000"
+    env_file:
+      - path: .env
+        required: false
     environment:
       - PORT=3000
       - APP_ENV=production
-      - GROQ_API_KEY=${GROQ_API_KEY:-}
-      - LLM_PROVIDER=${LLM_PROVIDER:-}
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
-      - SARVAM_API_KEY=${SARVAM_API_KEY:-}
-      - SARVAM_MODEL=${SARVAM_MODEL:-}
-      - SARVAM_STT_MODEL=${SARVAM_STT_MODEL:-}
-      - SARVAM_TTS_MODEL=${SARVAM_TTS_MODEL:-}
     restart: unless-stopped

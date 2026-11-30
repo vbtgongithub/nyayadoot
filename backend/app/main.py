@@ -7,11 +7,29 @@ import os
 from pathlib import Path
 from typing import Any
 
+_ENV_FILE_MTIMES: dict[Path, int] = {}
+_LOADED_ENV_KEYS: set[str] = set()
 
-def _load_local_env() -> None:
-    """Load root .env and backend/.env for local uvicorn runs without overriding OS env."""
+
+def _load_local_env(force: bool = False) -> bool:
+    """Load root .env and backend/.env for local runs, overriding stale OS keys and refreshing on change."""
+    if os.getenv("PYTEST_CURRENT_TEST") and not force:
+        return False
+
     root_dir = Path(__file__).resolve().parents[2]
-    for env_path in (root_dir / ".env", root_dir / "backend" / ".env"):
+    env_paths = (root_dir / ".env", root_dir / "backend" / ".env")
+    current_mtimes = {
+        p: (p.stat().st_mtime_ns if p.exists() else -1)
+        for p in env_paths
+    }
+    if not force and _ENV_FILE_MTIMES == current_mtimes:
+        return False
+
+    prev_gemini = os.environ.get("GEMINI_API_KEY", "")
+    parsed_values: dict[str, str] = {}
+    placeholder_keys: set[str] = set()
+
+    for env_path in env_paths:
         if not env_path.exists():
             continue
         for raw in env_path.read_text(encoding="utf-8").splitlines():
@@ -21,11 +39,32 @@ def _load_local_env() -> None:
             key, val = line.split("=", 1)
             key = key.strip()
             val = val.strip().strip('"').strip("'")
-            if key and val and not val.startswith("your_"):
-                os.environ.setdefault(key, val)
+            if not key:
+                continue
+            if val and not val.startswith("your_"):
+                parsed_values[key] = val
+                placeholder_keys.discard(key)
+            else:
+                parsed_values.pop(key, None)
+                placeholder_keys.add(key)
+
+    for stale_key in list(_LOADED_ENV_KEYS - set(parsed_values)):
+        os.environ.pop(stale_key, None)
+        _LOADED_ENV_KEYS.discard(stale_key)
+
+    for key, val in parsed_values.items():
+        os.environ[key] = val
+        _LOADED_ENV_KEYS.add(key)
+
+    if "OPENAI_API_KEY" in placeholder_keys and os.environ.get("OPENAI_API_KEY", "").strip().startswith("sk-or-"):
+        os.environ.pop("OPENAI_API_KEY", None)
+
+    _ENV_FILE_MTIMES.clear()
+    _ENV_FILE_MTIMES.update(current_mtimes)
+    return os.environ.get("GEMINI_API_KEY", "") != prev_gemini
 
 
-_load_local_env()
+_load_local_env(force=True)
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -33,8 +72,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import extractor
 from .extractor import (
     LANGUAGE_PROMPTS,
+    _clean_api_key,
     analyze_grievance,
     extract_single_field,
     get_active_providers,
@@ -202,10 +243,17 @@ class PdfRequest(BaseModel):
     draft_disclaimer: str | None = None
 
 
+def _refresh_local_env() -> None:
+    """Refresh env keys from .env when modified on disk during local runs."""
+    if _load_local_env(force=False):
+        extractor._GEMINI_COOLDOWN_UNTIL = 0.0
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
+    _refresh_local_env()
     has_key = any(
-        bool(os.getenv(k))
+        bool(_clean_api_key(k))
         for k in ("GROQ_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "SARVAM_API_KEY")
     )
     active = get_active_providers()
@@ -215,7 +263,7 @@ def health() -> dict[str, Any]:
         "version": "0.4.0",
         "mode": "cloud-ai-enhanced" if has_key else "local-verified-kb",
         "key_configured": has_key,
-        "sarvam_configured": bool(os.getenv("SARVAM_API_KEY", "").strip()),
+        "sarvam_configured": bool(_clean_api_key("SARVAM_API_KEY")),
         "active_llm_provider": active["llm"],
         "active_stt_provider": active["stt"],
         "key_message": (
@@ -298,6 +346,7 @@ def _parse_json_field(raw: Any, expected_type: type, default: Any) -> Any:
 
 @app.post("/api/analyze")
 def analyze(req: AnalyzeRequest) -> dict[str, Any]:
+    _refresh_local_env()
     result = analyze_grievance(
         text=req.text,
         language=req.language,
@@ -318,6 +367,7 @@ def analyze(req: AnalyzeRequest) -> dict[str, Any]:
 
 @app.post("/api/agent/turn")
 async def agent_turn(request: Request) -> dict[str, Any]:
+    _refresh_local_env()
     content_type = (request.headers.get("content-type") or "").lower()
     audio_bytes: bytes | None = None
     filename = "turn.webm"
@@ -390,6 +440,7 @@ async def agent_turn(request: Request) -> dict[str, Any]:
 
 @app.post("/api/voice-edit")
 def voice_edit(req: VoiceEditRequest) -> dict[str, Any]:
+    _refresh_local_env()
     parsed = parse_voice_edit_command(
         command=req.command,
         language=req.language,
@@ -415,6 +466,7 @@ def voice_edit(req: VoiceEditRequest) -> dict[str, Any]:
 
 @app.post("/api/extract-field")
 def extract_field(req: ExtractFieldRequest) -> dict[str, Any]:
+    _refresh_local_env()
     return extract_single_field(
         field_key=req.field_key,
         spoken_answer=req.spoken_answer,
@@ -428,6 +480,7 @@ async def transcribe(
     audio: UploadFile = File(...),
     language: str = Form("hi-IN"),
 ) -> dict[str, Any]:
+    _refresh_local_env()
     audio_bytes = await audio.read()
     return transcribe_audio_bytes(
         audio_bytes=audio_bytes,
@@ -439,6 +492,7 @@ async def transcribe(
 
 @app.post("/api/tts")
 def tts(req: TtsRequest) -> Response:
+    _refresh_local_env()
     result = synthesize_speech_bytes(text=req.text, language=req.language)
     if result is None:
         return JSONResponse(

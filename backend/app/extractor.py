@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
+import logging
 import os
 import re
 import time
@@ -12,6 +14,46 @@ import urllib.request
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+_HTTP_CALL_EXCEPTIONS = (
+    urllib.error.URLError,
+    http.client.HTTPException,
+    OSError,
+    TimeoutError,
+    KeyError,
+    IndexError,
+    ValueError,
+    json.JSONDecodeError,
+)
+
+_WHISPER_SUPPORTED_LANGS = {
+    "hi", "en", "te", "ta", "bn", "mr", "kn", "ml", "gu", "pa", "as", "ur",
+}
+
+
+def _clean_api_key(env_name: str) -> str:
+    """Return trimmed provider key, filtering placeholder strings and mismatched OpenRouter keys."""
+    key = os.getenv(env_name, "").strip()
+    if not key or key.startswith("your_"):
+        return ""
+    if env_name == "OPENAI_API_KEY" and key.startswith("sk-or-"):
+        return ""
+    return key
+
+
+def _log_provider_error(provider: str, exc: Exception) -> None:
+    """Log external provider failures without exposing credentials."""
+    if isinstance(exc, urllib.error.HTTPError):
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="ignore")[:240]
+        except Exception:
+            detail = str(exc.reason)
+        logger.warning("%s API failed with HTTP %s: %s", provider, exc.code, detail)
+    else:
+        logger.warning("%s API error (%s): %s", provider, type(exc).__name__, exc)
 
 from .kb import (
     DEPARTMENTS,
@@ -1044,10 +1086,10 @@ def _call_groq_llm(prompt: str, groq_key: str) -> dict[str, Any] | None:
 
 def _get_llm_provider_order(include_cooldown: bool = True) -> list[str]:
     """Resolve ordered LLM providers honoring LLM_PROVIDER and prioritizing Sarvam when configured."""
-    sarvam_key = os.getenv("SARVAM_API_KEY", "").strip()
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    sarvam_key = _clean_api_key("SARVAM_API_KEY")
+    groq_key = _clean_api_key("GROQ_API_KEY")
+    gemini_key = _clean_api_key("GEMINI_API_KEY")
+    openai_key = _clean_api_key("OPENAI_API_KEY")
     preferred = os.getenv("LLM_PROVIDER", "").strip().lower()
 
     gemini_ready = bool(gemini_key) and (
@@ -1072,13 +1114,13 @@ def _get_llm_provider_order(include_cooldown: bool = True) -> list[str]:
 def get_active_providers() -> dict[str, str]:
     """Return active primary LLM and STT provider names for diagnostics."""
     llm_order = _get_llm_provider_order(include_cooldown=False)
-    if os.getenv("SARVAM_API_KEY", "").strip():
+    if _clean_api_key("SARVAM_API_KEY"):
         stt = "sarvam"
-    elif os.getenv("GROQ_API_KEY", "").strip():
+    elif _clean_api_key("GROQ_API_KEY"):
         stt = "groq"
-    elif os.getenv("OPENAI_API_KEY", "").strip():
+    elif _clean_api_key("OPENAI_API_KEY"):
         stt = "openai"
-    elif os.getenv("GEMINI_API_KEY", "").strip():
+    elif _clean_api_key("GEMINI_API_KEY"):
         stt = "gemini"
     else:
         stt = "browser"
@@ -1094,10 +1136,10 @@ def _call_llm_json(
 ) -> dict[str, Any] | None:
     """Call configured LLM (Sarvam -> Gemini -> Groq -> OpenAI) with automatic failover & cooldown."""
     global _GEMINI_COOLDOWN_UNTIL
-    sarvam_key = os.getenv("SARVAM_API_KEY", "").strip()
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    sarvam_key = _clean_api_key("SARVAM_API_KEY")
+    groq_key = _clean_api_key("GROQ_API_KEY")
+    gemini_key = _clean_api_key("GEMINI_API_KEY")
+    openai_key = _clean_api_key("OPENAI_API_KEY")
 
     providers = _get_llm_provider_order(include_cooldown=True)
     if not providers:
@@ -1147,7 +1189,8 @@ def _call_llm_json(
             if provider != "gemini" and gemini_failed:
                 parsed["_fallback_from"] = "gemini"
             return parsed
-        except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError, json.JSONDecodeError):
+        except _HTTP_CALL_EXCEPTIONS as exc:
+            _log_provider_error(f"llm:{provider}", exc)
             if provider == "gemini":
                 gemini_failed = True
                 _GEMINI_COOLDOWN_UNTIL = time.monotonic() + _GEMINI_COOLDOWN_SECONDS
@@ -1698,7 +1741,7 @@ def _infer_text_language(text: str) -> str:
 
 def _detect_language_with_sarvam(text: str) -> str | None:
     """Identify text language using Sarvam AI /text-lid when SARVAM_API_KEY is configured."""
-    sarvam_key = os.getenv("SARVAM_API_KEY", "").strip()
+    sarvam_key = _clean_api_key("SARVAM_API_KEY")
     snippet = " ".join((text or "").strip().split())
     if not sarvam_key or len(snippet) < 3:
         return None
@@ -1714,7 +1757,8 @@ def _detect_language_with_sarvam(text: str) -> str | None:
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return _normalize_lang(data.get("language_code"))
-    except (urllib.error.URLError, TimeoutError, KeyError, ValueError, json.JSONDecodeError):
+    except _HTTP_CALL_EXCEPTIONS as exc:
+        _log_provider_error("sarvam:text-lid", exc)
         return None
 
 
@@ -2931,7 +2975,7 @@ def _run_gemini_multimodal_turn(
 ) -> dict[str, Any] | None:
     """Single-call Gemini multimodal audio transcription + autonomous turn reasoning."""
     global _GEMINI_COOLDOWN_UNTIL
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    gemini_key = _clean_api_key("GEMINI_API_KEY")
     if not gemini_key or time.monotonic() < _GEMINI_COOLDOWN_UNTIL:
         return None
     prompt = _build_agent_llm_prompt(
@@ -2974,7 +3018,8 @@ def _run_gemini_multimodal_turn(
                 raise ValueError("Invalid Gemini multimodal turn response")
             parsed["_engine"] = "gemini-multimodal"
             return parsed
-    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError, json.JSONDecodeError):
+    except _HTTP_CALL_EXCEPTIONS as exc:
+        _log_provider_error("gemini:multimodal", exc)
         _GEMINI_COOLDOWN_UNTIL = time.monotonic() + _GEMINI_COOLDOWN_SECONDS
         return None
 
@@ -3070,10 +3115,10 @@ def run_agent_turn(
             }
 
         preferred_llm = os.getenv("LLM_PROVIDER", "").strip().lower()
-        sarvam_key = os.getenv("SARVAM_API_KEY", "").strip()
+        sarvam_key = _clean_api_key("SARVAM_API_KEY")
         use_gemini_multimodal = (
             not wispr_flow_mode
-            and bool(os.getenv("GEMINI_API_KEY", "").strip())
+            and bool(_clean_api_key("GEMINI_API_KEY"))
             and (
                 preferred_llm == "gemini"
                 or (not sarvam_key and preferred_llm not in {"sarvam", "groq", "openai"})
@@ -3090,8 +3135,11 @@ def run_agent_turn(
                 force_draft=force_draft,
             )
             if llm_turn:
-                raw_text = " ".join(str(llm_turn.get("user_transcript_local") or "").strip().split())
-                stt_engine = "gemini-multimodal"
+                raw_text = _sanitize_stt_transcript(str(llm_turn.get("user_transcript_local") or ""))
+                if raw_text:
+                    stt_engine = "gemini-multimodal"
+                else:
+                    llm_turn = None
 
         if not raw_text:
             stt = transcribe_audio_bytes(
@@ -3480,6 +3528,51 @@ def _sarvam_lang_code(target_lang: str) -> str:
     return sarvam_map.get(norm, norm)
 
 
+_STT_SILENCE_RE = re.compile(
+    r"^[\[\(]\s*(?:silence|no\s+speech|inaudible|background\s+noise|noise|music|blank_audio)\s*[\]\)]$",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_stt_transcript(raw_txt: str) -> str:
+    """Clean civic terms and reject non-speech markers or punctuation-only ASR noise."""
+    cleaned = _clean_civic_transcript(raw_txt)
+    if not cleaned or _STT_SILENCE_RE.fullmatch(cleaned):
+        return ""
+    if not re.search(r"[\w\u0900-\u0DFF]", cleaned):
+        return ""
+    return cleaned
+
+
+def _normalize_audio_meta(filename: str, content_type: str) -> tuple[str, str]:
+    """Strip codec parameters from MIME types and ensure filename extension matches container."""
+    clean_mime = (content_type or "audio/webm").split(";")[0].strip().lower() or "audio/webm"
+    ext_by_mime = {
+        "audio/webm": ".webm",
+        "video/webm": ".webm",
+        "audio/mp4": ".mp4",
+        "audio/m4a": ".m4a",
+        "audio/x-m4a": ".m4a",
+        "audio/wav": ".wav",
+        "audio/x-wav": ".wav",
+        "audio/wave": ".wav",
+        "audio/ogg": ".ogg",
+        "audio/opus": ".ogg",
+        "audio/mpeg": ".mp3",
+        "audio/mp3": ".mp3",
+        "audio/flac": ".flac",
+    }
+    raw_name = (filename or "recording.webm").strip() or "recording.webm"
+    if "." in raw_name:
+        ext = "." + raw_name.rsplit(".", 1)[1].lower()
+        if ext in set(ext_by_mime.values()):
+            return raw_name, clean_mime
+        base_name = raw_name.rsplit(".", 1)[0] or "recording"
+    else:
+        base_name = raw_name
+    return f"{base_name}{ext_by_mime.get(clean_mime, '.webm')}", clean_mime
+
+
 def transcribe_audio_bytes(
     audio_bytes: bytes,
     filename: str = "recording.webm",
@@ -3496,13 +3589,15 @@ def transcribe_audio_bytes(
             "message": "Recorded audio was too short or empty. Please speak clearly or type your message.",
         }
 
-    sarvam_key = os.getenv("SARVAM_API_KEY", "").strip()
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    sarvam_key = _clean_api_key("SARVAM_API_KEY")
+    groq_key = _clean_api_key("GROQ_API_KEY")
+    openai_key = _clean_api_key("OPENAI_API_KEY")
+    gemini_key = _clean_api_key("GEMINI_API_KEY")
     is_auto = language == "auto"
+    safe_filename, clean_mime = _normalize_audio_meta(filename, content_type)
 
     had_provider_error = False
+    has_any_stt_key = bool(sarvam_key or groq_key or openai_key or gemini_key)
 
     if sarvam_key:
         primary_stt_model = os.getenv("SARVAM_STT_MODEL", "").strip() or "saaras:v4"
@@ -3550,11 +3645,10 @@ def transcribe_audio_bytes(
                         ]
                     )
                 fields["language_code"] = "unknown" if is_auto else _sarvam_lang_code(language)
-                clean_mime = (content_type or "audio/webm").split(";")[0].strip().lower() or "audio/webm"
                 body, ctype = _encode_multipart(
                     fields,
                     "file",
-                    filename,
+                    safe_filename,
                     clean_mime,
                     audio_bytes,
                 )
@@ -3565,7 +3659,7 @@ def transcribe_audio_bytes(
                 )
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-                    txt = _clean_civic_transcript(data.get("transcript") or "")
+                    txt = _sanitize_stt_transcript(data.get("transcript") or "")
                     det = _normalize_lang(data.get("language_code"))
                     if txt:
                         inferred_txt = _infer_text_language(txt)
@@ -3582,12 +3676,14 @@ def transcribe_audio_bytes(
                             "engine": "sarvam",
                         }
                 break
-            except urllib.error.HTTPError:
+            except urllib.error.HTTPError as exc:
                 had_provider_error = True
+                _log_provider_error(f"stt:sarvam:{stt_model}", exc)
                 if idx + 1 < len(candidate_models):
                     continue
-            except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError, json.JSONDecodeError):
+            except _HTTP_CALL_EXCEPTIONS as exc:
                 had_provider_error = True
+                _log_provider_error(f"stt:sarvam:{stt_model}", exc)
                 break
 
     if groq_key:
@@ -3598,13 +3694,15 @@ def transcribe_audio_bytes(
                 "prompt": GOVERNANCE_STT_HINTS,
             }
             if not is_auto:
-                iso_lang = language.split("-")[0]
-                fields["language"] = "hi" if iso_lang == "bho" else iso_lang
+                iso_lang = language.split("-")[0].lower()
+                whisper_lang = "hi" if iso_lang == "bho" else iso_lang
+                if whisper_lang in _WHISPER_SUPPORTED_LANGS:
+                    fields["language"] = whisper_lang
             body, ctype = _encode_multipart(
                 fields,
                 "file",
-                filename,
-                content_type,
+                safe_filename,
+                clean_mime,
                 audio_bytes,
             )
             req = urllib.request.Request(
@@ -3618,7 +3716,7 @@ def transcribe_audio_bytes(
             )
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                txt = (data.get("text") or "").strip()
+                txt = _sanitize_stt_transcript(data.get("text") or "")
                 det = _normalize_lang(data.get("language"))
                 if txt:
                     return {
@@ -3627,8 +3725,9 @@ def transcribe_audio_bytes(
                         "detected_language": det or _infer_text_language(txt),
                         "engine": "groq-whisper",
                     }
-        except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError, json.JSONDecodeError):
+        except _HTTP_CALL_EXCEPTIONS as exc:
             had_provider_error = True
+            _log_provider_error("stt:groq", exc)
 
     if openai_key:
         try:
@@ -3638,13 +3737,15 @@ def transcribe_audio_bytes(
                 "prompt": GOVERNANCE_STT_HINTS,
             }
             if not is_auto:
-                iso_lang = language.split("-")[0]
-                fields["language"] = "hi" if iso_lang == "bho" else iso_lang
+                iso_lang = language.split("-")[0].lower()
+                whisper_lang = "hi" if iso_lang == "bho" else iso_lang
+                if whisper_lang in _WHISPER_SUPPORTED_LANGS:
+                    fields["language"] = whisper_lang
             body, ctype = _encode_multipart(
                 fields,
                 "file",
-                filename,
-                content_type,
+                safe_filename,
+                clean_mime,
                 audio_bytes,
             )
             req = urllib.request.Request(
@@ -3654,7 +3755,7 @@ def transcribe_audio_bytes(
             )
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                txt = (data.get("text") or "").strip()
+                txt = _sanitize_stt_transcript(data.get("text") or "")
                 det = _normalize_lang(data.get("language"))
                 if txt:
                     return {
@@ -3663,13 +3764,13 @@ def transcribe_audio_bytes(
                         "detected_language": det or _infer_text_language(txt),
                         "engine": "openai-whisper",
                     }
-        except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError, json.JSONDecodeError):
+        except _HTTP_CALL_EXCEPTIONS as exc:
             had_provider_error = True
+            _log_provider_error("stt:openai", exc)
 
     if gemini_key:
         try:
             b64_audio = base64.b64encode(audio_bytes).decode("ascii")
-            clean_mime = content_type.split(";")[0].strip() or "audio/webm"
             url = (
                 "https://generativelanguage.googleapis.com/v1beta/models/"
                 f"gemini-2.5-flash:generateContent?key={gemini_key}"
@@ -3706,7 +3807,7 @@ def transcribe_audio_bytes(
                 data = json.loads(resp.read().decode("utf-8"))
                 raw = (data["candidates"][0]["content"]["parts"][0].get("text") or "").strip()
                 parsed = _extract_json_object(raw)
-                txt = (parsed.get("transcript") or "").strip()
+                txt = _sanitize_stt_transcript(parsed.get("transcript") or "")
                 det = _normalize_lang(parsed.get("detected_language"))
                 if txt:
                     return {
@@ -3715,8 +3816,9 @@ def transcribe_audio_bytes(
                         "detected_language": det or _infer_text_language(txt),
                         "engine": "gemini-stt",
                     }
-        except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError, json.JSONDecodeError):
+        except _HTTP_CALL_EXCEPTIONS as exc:
             had_provider_error = True
+            _log_provider_error("stt:gemini", exc)
 
     if had_provider_error:
         return {
@@ -3725,6 +3827,15 @@ def transcribe_audio_bytes(
             "detected_language": None,
             "engine": "stt-fallback-error",
             "message": "Server transcription could not reach cloud STT right now. Please type below or tap a Quick Demo Preset.",
+        }
+
+    if has_any_stt_key:
+        return {
+            "ok": False,
+            "transcript": "",
+            "detected_language": None,
+            "engine": "stt-empty-audio",
+            "message": "Could not catch speech clearly. Please speak closer to the mic or type below.",
         }
 
     return {
@@ -3745,8 +3856,8 @@ def synthesize_speech_bytes(text: str, language: str = "hi-IN") -> tuple[bytes, 
     if not cleaned:
         return None
     target_lang = _normalize_lang(language) or "hi-IN"
-    sarvam_key = os.getenv("SARVAM_API_KEY", "").strip()
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    sarvam_key = _clean_api_key("SARVAM_API_KEY")
+    openai_key = _clean_api_key("OPENAI_API_KEY")
 
     try:
         if sarvam_key:
@@ -3785,7 +3896,8 @@ def synthesize_speech_bytes(text: str, language: str = "hi-IN") -> tuple[bytes, 
                         if audios:
                             return base64.b64decode(audios[0]), "audio/wav"
                     break
-                except urllib.error.HTTPError:
+                except urllib.error.HTTPError as exc:
+                    _log_provider_error(f"tts:sarvam:{tts_model}", exc)
                     if idx + 1 < len(tts_attempts):
                         continue
                     break
@@ -3806,7 +3918,8 @@ def synthesize_speech_bytes(text: str, language: str = "hi-IN") -> tuple[bytes, 
             )
             with urllib.request.urlopen(req, timeout=12) as resp:
                 return resp.read(), "audio/mpeg"
-    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError, json.JSONDecodeError):
+    except _HTTP_CALL_EXCEPTIONS as exc:
+        _log_provider_error("tts", exc)
         return None
 
     return None

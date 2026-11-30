@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
   appendNarrativeTurn,
   type ComplaintLifecycle,
@@ -33,6 +33,7 @@ interface CandidateDepartment {
   name: string;
   description: string;
   portal: string;
+  portal_url?: string | null;
   confidence: number;
 }
 
@@ -66,6 +67,8 @@ interface DepartmentInfo {
   description?: string;
   portal: string;
   portal_url: string;
+  verification_status?: string;
+  verification_label?: string;
   escalation_authority: string;
   addressee_title?: string;
   pdf_template?: string;
@@ -129,6 +132,12 @@ interface AuthorityResolutionInfo {
   resolution_status?: string;
   verification_status?: string;
   verification_label?: string;
+  official_portal_url?: string | null;
+  selected_authority?: {
+    official_portal_url?: string | null;
+    official_portal?: string | null;
+    official_name?: string | null;
+  } | null;
   authority_confidence?: number;
   needs_jurisdiction_clarification?: boolean;
   clarification_questions?: string[];
@@ -391,9 +400,288 @@ const BASE_FORM_FIELDS: RequiredFieldDef[] = [
 const VAD_SILENCE_MS = 1800;
 const VAD_RMS_THRESHOLD = 0.022;
 
+const CPGRAMS_FALLBACK_URL = "https://pgportal.gov.in/";
+
+const VERIFIED_PORTAL_URL_BY_DEPT: Record<string, string> = {
+  dept_social_welfare: "https://pgportal.gov.in/",
+  dept_municipal_water: "https://pgportal.gov.in/",
+  dept_electricity: "https://pgportal.gov.in/",
+  dept_consumer: "https://consumerhelpline.gov.in/",
+  dept_rti_general: "https://rtionline.gov.in/",
+  dept_rbi_banking: "https://cms.rbi.org.in/",
+  dept_cyber_crime: "https://cybercrime.gov.in/",
+  dept_pds_ration: "https://nfsa.gov.in/",
+  dept_mgnrega_labour: "https://samadhan.labour.gov.in/",
+  dept_police_fir: "https://digitalpolice.gov.in/",
+  dept_health_pmjay: "https://cgrms.pmjay.gov.in/",
+  dept_edistrict_rtps: "https://pgportal.gov.in/",
+  dept_general_legal: "https://pgportal.gov.in/",
+};
+
+const FACT_KEY_ALIASES: Record<string, string> = {
+  name: "complainant_name",
+  applicant_name: "complainant_name",
+  full_name: "complainant_name",
+  address: "location",
+  city: "location",
+  ward: "location",
+};
+
+const INTERNAL_FACT_KEYS = new Set<string>([
+  "raw_narrative",
+  "custom_routing",
+  "department_id",
+  "category_id",
+  "authority_id",
+  "selected_department_id",
+  "selected_category_id",
+  "selected_authority_id",
+  "detected_language",
+  "confidence",
+  "language",
+  "fields",
+  "needs_clarification",
+  "portal_url",
+  "verification_status",
+  "verification_label",
+  "analysis_engine",
+  "stt_engine",
+]);
+
+function normalizeKnownFacts(raw: Record<string, unknown> | null | undefined): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  if (!raw || typeof raw !== "object") return normalized;
+
+  // Apply non-alias keys first so canonical keys take precedence over legacy aliases like "name"
+  const entries = Object.entries(raw);
+  for (const [k, v] of entries) {
+    if (typeof v !== "string") continue;
+    const cleanVal = v.trim();
+    if (!cleanVal || k.startsWith("_") || INTERNAL_FACT_KEYS.has(k) || FACT_KEY_ALIASES[k]) {
+      continue;
+    }
+    normalized[k] = cleanVal;
+  }
+  for (const [k, v] of entries) {
+    if (typeof v !== "string") continue;
+    const cleanVal = v.trim();
+    const canonical = FACT_KEY_ALIASES[k];
+    if (!cleanVal || !canonical) continue;
+    if (!normalized[canonical]) {
+      normalized[canonical] = cleanVal;
+    }
+  }
+  return normalized;
+}
+
+const THINKING_STAGES_AUDIO = [
+  "Transcribing audio...",
+  "Identifying language & jurisdiction...",
+  "Drafting reply...",
+];
+
+const THINKING_STAGES_TEXT = [
+  "Identifying language & jurisdiction...",
+  "Drafting reply...",
+];
+
+const EQ_BAR_WEIGHTS = [0.46, 0.84, 1.0, 0.78, 0.52];
+
+type IconProps = { size?: number; className?: string };
+
+const SvgIcon = ({
+  size = 18,
+  className,
+  children,
+}: IconProps & { children: ReactNode }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.75"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    {children}
+  </svg>
+);
+
+const IconNewSession = ({ size = 18, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+    <path d="M3 3v5h5" />
+  </SvgIcon>
+);
+
+const IconDocument = ({ size = 16, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+    <polyline points="14 2 14 8 20 8" />
+    <line x1="8" y1="13" x2="16" y2="13" />
+    <line x1="8" y1="17" x2="13" y2="17" />
+  </SvgIcon>
+);
+
+const IconVolumeOn = ({ size = 16, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+    <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+    <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+  </SvgIcon>
+);
+
+const IconVolumeOff = ({ size = 16, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+    <line x1="23" y1="9" x2="17" y2="15" />
+    <line x1="17" y1="9" x2="23" y2="15" />
+  </SvgIcon>
+);
+
+const IconMoreDots = ({ size = 18, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <circle cx="12" cy="12" r="1" fill="currentColor" />
+    <circle cx="19" cy="12" r="1" fill="currentColor" />
+    <circle cx="5" cy="12" r="1" fill="currentColor" />
+  </SvgIcon>
+);
+
+const IconClose = ({ size = 17, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <line x1="18" y1="6" x2="6" y2="18" />
+    <line x1="6" y1="6" x2="18" y2="18" />
+  </SvgIcon>
+);
+
+const IconPlus = ({ size = 18, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <line x1="12" y1="5" x2="12" y2="19" />
+    <line x1="5" y1="12" x2="19" y2="12" />
+  </SvgIcon>
+);
+
+const IconMic = ({ size = 17, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <rect x="9" y="2" width="6" height="12" rx="3" />
+    <path d="M5 10a7 7 0 0 0 14 0" />
+    <line x1="12" y1="17" x2="12" y2="21" />
+    <line x1="8" y1="21" x2="16" y2="21" />
+  </SvgIcon>
+);
+
+const IconStop = ({ size = 15, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" />
+  </SvgIcon>
+);
+
+const IconCopy = ({ size = 14, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <rect x="9" y="9" width="13" height="13" rx="2" />
+    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+  </SvgIcon>
+);
+
+const IconCheck = ({ size = 14, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <polyline points="20 6 9 17 4 12" />
+  </SvgIcon>
+);
+
+const IconGlobe = ({ size = 15, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <circle cx="12" cy="12" r="10" />
+    <line x1="2" y1="12" x2="22" y2="12" />
+    <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+  </SvgIcon>
+);
+
+const IconLock = ({ size = 14, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <rect x="3" y="11" width="18" height="11" rx="2" />
+    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+  </SvgIcon>
+);
+
+const IconShieldCheck = ({ size = 15, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+    <polyline points="9 12 11 14 15 10" />
+  </SvgIcon>
+);
+
+const IconAlertTriangle = ({ size = 15, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+    <line x1="12" y1="9" x2="12" y2="13" />
+    <line x1="12" y1="17" x2="12.01" y2="17" />
+  </SvgIcon>
+);
+
+const IconPhone = ({ size = 17, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z" />
+  </SvgIcon>
+);
+
+const IconDownload = ({ size = 17, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+    <polyline points="7 10 12 15 17 10" />
+    <line x1="12" y1="15" x2="12" y2="3" />
+  </SvgIcon>
+);
+
+const IconExternalLink = ({ size = 15, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+    <polyline points="15 3 21 3 21 9" />
+    <line x1="10" y1="14" x2="21" y2="3" />
+  </SvgIcon>
+);
+
+const IconArrowLeft = ({ size = 15, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <line x1="19" y1="12" x2="5" y2="12" />
+    <polyline points="12 19 5 12 12 5" />
+  </SvgIcon>
+);
+
+const IconArrowRight = ({ size = 16, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <line x1="5" y1="12" x2="19" y2="12" />
+    <polyline points="12 5 19 12 12 19" />
+  </SvgIcon>
+);
+
+const IconChevronDown = ({ size = 16, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <polyline points="6 9 12 15 18 9" />
+  </SvgIcon>
+);
+
+const IconSquare = ({ size = 14, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <rect x="4" y="4" width="16" height="16" rx="3" />
+  </SvgIcon>
+);
+
+const IconZap = ({ size = 16, className }: IconProps) => (
+  <SvgIcon size={size} className={className}>
+    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+  </SvgIcon>
+);
+
 export default function App() {
   const [screen, setScreen] = useState<ScreenMode>("chat");
+  const [navDirection, setNavDirection] = useState<"forward" | "back">("forward");
   const [orbState, setOrbState] = useState<OrbState>("idle");
+  const [thinkingStageIdx, setThinkingStageIdx] = useState(0);
+  const [thinkingIsAudio, setThinkingIsAudio] = useState(true);
   const [micLevel, setMicLevel] = useState(0);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [presets, setPresets] = useState<PresetOption[]>([]);
@@ -426,6 +714,7 @@ export default function App() {
 
   // Screen 2 controls
   const [showDeptPicker, setShowDeptPicker] = useState(false);
+  const [showPetitionPreview, setShowPetitionPreview] = useState(false);
   const [formFieldListening, setFormFieldListening] = useState<string | null>(null);
   const [syncingForm, setSyncingForm] = useState(false);
   const [voiceEditInput, setVoiceEditInput] = useState("");
@@ -437,6 +726,8 @@ export default function App() {
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [pdfDownloaded, setPdfDownloaded] = useState(false);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [copiedPortalUrl, setCopiedPortalUrl] = useState(false);
+  const [showAllPortalFields, setShowAllPortalFields] = useState(false);
 
   // Refs for async audio / VAD / callbacks
   const knownFactsRef = useRef<Record<string, string>>({});
@@ -480,15 +771,14 @@ export default function App() {
   const streamIntervalRef = useRef<number | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
 
-  const savedFactsCount = Object.values(knownFacts).filter(
+  const normalizedSavedFacts = normalizeKnownFacts(knownFacts);
+  const savedFactsCount = Object.values(normalizedSavedFacts).filter(
     (v) => typeof v === "string" && v.trim().length > 0
   ).length;
 
   useEffect(() => {
-    knownFactsRef.current = knownFacts;
-    const count = Object.values(knownFacts).filter(
-      (v) => typeof v === "string" && v.trim().length > 0
-    ).length;
+    knownFactsRef.current = normalizedSavedFacts;
+    const count = savedFactsCount;
     if (count > prevSavedCountRef.current) {
       setFormPulse(true);
       const timer = window.setTimeout(() => setFormPulse(false), 700);
@@ -496,7 +786,7 @@ export default function App() {
       return () => window.clearTimeout(timer);
     }
     prevSavedCountRef.current = count;
-  }, [knownFacts]);
+  }, [knownFacts, savedFactsCount]);
 
   useEffect(() => {
     activeDeptRef.current = activeDepartment;
@@ -526,6 +816,19 @@ export default function App() {
   useEffect(() => {
     screenRef.current = screen;
   }, [screen]);
+
+  useEffect(() => {
+    if (orbState !== "thinking") {
+      setThinkingStageIdx(0);
+      return;
+    }
+    const stages = thinkingIsAudio ? THINKING_STAGES_AUDIO : THINKING_STAGES_TEXT;
+    setThinkingStageIdx(0);
+    const timer = window.setInterval(() => {
+      setThinkingStageIdx((prev) => (prev + 1) % stages.length);
+    }, 1350);
+    return () => window.clearInterval(timer);
+  }, [orbState, thinkingIsAudio]);
 
   useEffect(() => {
     fetch("/api/health")
@@ -899,21 +1202,15 @@ export default function App() {
     factsOverride?: Record<string, string>
   ): string => {
     if (data.spoken_summary_en) return data.spoken_summary_en;
-    const facts = factsOverride || knownFactsRef.current;
+    const facts = factsOverride || normalizedSavedFacts;
     const deptName = data.department.short_title || data.department.name;
     const name =
       facts.complainant_name ||
-      facts.name ||
       data.extracted_facts?.complainant_name ||
       "Citizen Applicant";
     const loc =
       facts.location || data.extracted_facts?.location || "Not specified";
-    const laws =
-      data.verified_statutes
-        ?.slice(0, 2)
-        .map((s) => s.act)
-        .join(", ") || "Citizen Grievance Charter";
-    return `Routed to ${deptName} (${data.department.portal}). Complainant: ${name}. Location: ${loc}. Legal basis: ${laws}.`;
+    return `Prepared petition for ${name} (${loc}) under ${deptName}. Please review your details below before generating the PDF and portal kit.`;
   };
 
   const buildSavedChipsDiff = (
@@ -922,13 +1219,14 @@ export default function App() {
     dept?: DepartmentInfo | null,
     hadDeptBefore?: boolean
   ): Array<{ label: string; value: string }> => {
+    const cleanBefore = normalizeKnownFacts(beforeFacts);
+    const cleanAfter = normalizeKnownFacts(afterFacts);
     const chips: Array<{ label: string; value: string }> = [];
     if (dept && !hadDeptBefore) {
       chips.push({ label: "Dept", value: dept.short_title || dept.name });
     }
-    for (const [k, v] of Object.entries(afterFacts)) {
-      const clean = typeof v === "string" ? v.trim() : "";
-      if (clean && clean !== (beforeFacts[k] || "").trim()) {
+    for (const [k, clean] of Object.entries(cleanAfter)) {
+      if (clean && clean !== (cleanBefore[k] || "")) {
         chips.push({ label: FIELD_CHIP_LABELS[k] || k.replace(/_/g, " "), value: clean });
       }
     }
@@ -1083,22 +1381,14 @@ export default function App() {
     const resolvedLang = data.detected_language || data.language || "en-IN";
     applyDetectedLanguage(resolvedLang, data.detected_language_label);
 
-    const mergedFacts: Record<string, string> = {
+    const mergedFacts = normalizeKnownFacts({
       ...data.extracted_facts.fields,
       ...updatedFacts,
-    };
-    if (data.extracted_facts.complainant_name && !mergedFacts.complainant_name) {
-      mergedFacts.complainant_name = data.extracted_facts.complainant_name;
-    }
-    if (data.extracted_facts.location && !mergedFacts.location) {
-      mergedFacts.location = data.extracted_facts.location;
-    }
-    if (data.extracted_facts.duration && !mergedFacts.duration) {
-      mergedFacts.duration = data.extracted_facts.duration;
-    }
-    if (data.extracted_facts.amount && !mergedFacts.amount) {
-      mergedFacts.amount = data.extracted_facts.amount;
-    }
+      ...(data.extracted_facts.complainant_name ? { complainant_name: data.extracted_facts.complainant_name } : {}),
+      ...(data.extracted_facts.location ? { location: data.extracted_facts.location } : {}),
+      ...(data.extracted_facts.duration ? { duration: data.extracted_facts.duration } : {}),
+      ...(data.extracted_facts.amount ? { amount: data.extracted_facts.amount } : {}),
+    });
     knownFactsRef.current = mergedFacts;
     setKnownFacts(mergedFacts);
 
@@ -1263,9 +1553,10 @@ export default function App() {
 
     setStatusNote(null);
     setLiveSpeechCaption("");
+    setThinkingIsAudio(Boolean(opts.audioBlob));
     setOrbState("thinking");
 
-    const beforeFacts = { ...knownFactsRef.current };
+    const beforeFacts = normalizeKnownFacts(knownFactsRef.current);
     const hadDeptBefore = Boolean(activeDeptRef.current);
     const historyPayload = conversationFeedRef.current
       .filter((t) => !t.isWelcome)
@@ -1337,13 +1628,14 @@ export default function App() {
             if (!turnData.needs_retry) {
               narrativeRef.current = appendNarrativeTurn(narrativeRef.current, userLocal);
             }
+            const showUserEn =
+              Boolean(turnData.user_transcript_en) &&
+              resolvedLang !== "en-IN" &&
+              turnData.user_transcript_en!.trim().toLowerCase() !== userLocal.trim().toLowerCase();
             appendFeedTurn({
               role: "user",
               textLocal: userLocal,
-              textEn:
-                turnData.user_transcript_en && turnData.user_transcript_en !== userLocal
-                  ? turnData.user_transcript_en
-                  : undefined,
+              textEn: showUserEn ? turnData.user_transcript_en : undefined,
               langLabel:
                 turnData.detected_language_label ||
                 LANG_BADGE_LABELS[resolvedLang] ||
@@ -1356,19 +1648,21 @@ export default function App() {
             setActiveDepartment(turnData.department);
             activeDeptRef.current = turnData.department;
           }
-          const updatedFacts = {
+          const updatedFacts = normalizeKnownFacts({
             ...knownFactsRef.current,
             ...(turnData.known_facts || {}),
-          };
+          });
           knownFactsRef.current = updatedFacts;
           setKnownFacts(updatedFacts);
 
-          const savedChips = buildSavedChipsDiff(
-            beforeFacts,
-            updatedFacts,
-            turnData.department,
-            hadDeptBefore
-          );
+          const savedChips = turnData.needs_retry
+            ? []
+            : buildSavedChipsDiff(
+                beforeFacts,
+                updatedFacts,
+                turnData.department,
+                hadDeptBefore
+              );
 
           if (turnData.needs_disambiguation && turnData.candidate_departments?.length) {
             setPendingDisambiguation(turnData.candidate_departments);
@@ -1419,8 +1713,10 @@ export default function App() {
               role: "agent",
               textLocal: fullResult.spoken_summary,
               textEn:
+                resolvedLang !== "en-IN" &&
                 fullResult.spoken_summary_en &&
-                fullResult.spoken_summary_en !== fullResult.spoken_summary
+                fullResult.spoken_summary_en.trim().toLowerCase() !==
+                  fullResult.spoken_summary.trim().toLowerCase()
                   ? fullResult.spoken_summary_en
                   : undefined,
               langCode: resolvedLang,
@@ -1450,8 +1746,17 @@ export default function App() {
             awaitingAnswerRef.current = Boolean(turnData.next_question_local);
             const replyLocal = turnData.reply_local || turnData.reply_en || "";
             const replyEn =
-              turnData.reply_en && turnData.reply_en !== replyLocal
+              turnData.reply_en &&
+              resolvedLang !== "en-IN" &&
+              turnData.reply_en.trim().toLowerCase() !== replyLocal.trim().toLowerCase()
                 ? turnData.reply_en
+                : undefined;
+            const nextQuestionEn =
+              turnData.next_question_en &&
+              resolvedLang !== "en-IN" &&
+              turnData.next_question_en.trim().toLowerCase() !==
+                (turnData.next_question_local || "").trim().toLowerCase()
+                ? turnData.next_question_en
                 : undefined;
             appendFeedTurn({
               role: "agent",
@@ -1460,7 +1765,7 @@ export default function App() {
               langCode: resolvedLang,
               savedChips,
               nextQuestion: turnData.next_question_local,
-              nextQuestionEn: turnData.next_question_en,
+              nextQuestionEn,
             });
             setOrbState("speaking");
             speakText(
@@ -1469,7 +1774,12 @@ export default function App() {
                 : replyLocal,
               resolvedLang,
               () => {
-                if (turnData.needs_disambiguation || consecutiveRetriesRef.current >= 2) {
+                if (
+                  turnData.needs_disambiguation ||
+                  consecutiveRetriesRef.current >= 2 ||
+                  turnData.analysis_engine === "stt-fallback-error" ||
+                  turnData.analysis_engine === "local-fallback"
+                ) {
                   setOrbState("idle");
                 } else {
                   window.setTimeout(() => {
@@ -1990,6 +2300,7 @@ export default function App() {
     }
 
     if (narrativeRef.current) {
+      setThinkingIsAudio(false);
       setOrbState("thinking");
       await callAnalyzeApi({
         userText: narrativeRef.current,
@@ -2011,7 +2322,7 @@ export default function App() {
       name: cand.name,
       short_title: cand.short_title,
       portal: cand.portal,
-      portal_url: "",
+      portal_url: cand.portal_url || VERIFIED_PORTAL_URL_BY_DEPT[cand.id] || "",
       escalation_authority: "",
       sla_days: 30,
     };
@@ -2028,6 +2339,7 @@ export default function App() {
       langCode: detectedLangRef.current || "en-IN",
     });
 
+    setThinkingIsAudio(false);
     setOrbState("thinking");
     void callAnalyzeApi({
       userText: "",
@@ -2104,12 +2416,13 @@ export default function App() {
       }
       const data: AnalysisResult = await res.json();
       if (turnSessionId !== complaintSessionIdRef.current) return;
-      const nextFacts: Record<string, string> = {
+      const nextFacts = normalizeKnownFacts({
         ...data.extracted_facts.fields,
         ...knownFactsRef.current,
-      };
+      });
       if (data.voice_edit?.matched && data.voice_edit.updated_field && data.voice_edit.updated_value) {
-        nextFacts[data.voice_edit.updated_field] = data.voice_edit.updated_value;
+        const canonicalField = FACT_KEY_ALIASES[data.voice_edit.updated_field] || data.voice_edit.updated_field;
+        nextFacts[canonicalField] = data.voice_edit.updated_value;
         knownFactsRef.current = nextFacts;
         setKnownFacts(nextFacts);
         setAnalysis(data);
@@ -2117,7 +2430,7 @@ export default function App() {
         activeDeptRef.current = data.department;
         setVoiceEditInput("");
         setVoiceEditFeedback(
-          `✓ Updated ${resolveFieldLabel(data.voice_edit.updated_field)}: ${data.voice_edit.updated_value}`
+          `Updated ${resolveFieldLabel(canonicalField)}: ${data.voice_edit.updated_value}`
         );
       } else {
         setVoiceEditFeedback('Try: "Change location to Patna" or "Age ko 54 kar do".');
@@ -2157,21 +2470,20 @@ export default function App() {
           department_name: analysis.department.name,
           portal: analysis.department.portal,
           complainant_name:
-            knownFacts.complainant_name ||
-            knownFacts.name ||
+            normalizedSavedFacts.complainant_name ||
             analysis.extracted_facts?.complainant_name ||
             "Citizen Applicant",
           location:
-            knownFacts.location || analysis.extracted_facts?.location || "Not specified",
+            normalizedSavedFacts.location || analysis.extracted_facts?.location || "Not specified",
           duration:
-            knownFacts.duration || analysis.extracted_facts?.duration || "Not specified",
-          amount: knownFacts.amount || analysis.extracted_facts?.amount || "N/A",
+            normalizedSavedFacts.duration || analysis.extracted_facts?.duration || "Not specified",
+          amount: normalizedSavedFacts.amount || analysis.extracted_facts?.amount || "N/A",
           subject: fc.subject,
           narrative: fc.statement_of_facts,
           relief_sought: fc.relief_sought,
           escalation_authority: analysis.department.escalation_authority,
           statutes: analysis.verified_statutes,
-          details: { ...fc.details, ...knownFacts },
+          details: { ...fc.details, ...normalizedSavedFacts },
           attachments: fc.attachments,
           urgent_banner: analysis.portal_kit.urgent_banner || null,
           complaint_domain: fc.complaint_domain || analysis.classification?.domain_name || null,
@@ -2180,7 +2492,7 @@ export default function App() {
           jurisdiction: analysis.jurisdiction || null,
           authority_resolution: analysis.authority_resolution || null,
           verification_status: analysis.portal_kit.portal_verification_status || null,
-          portal_url: analysis.portal_kit.portal_url || null,
+          portal_url: resolvedPortalUrl || null,
           submission_instructions: analysis.portal_kit.submission_instructions || [],
           draft_disclaimer: analysis.portal_kit.draft_disclaimer || null,
         }),
@@ -2219,6 +2531,16 @@ export default function App() {
     }
   };
 
+  const copyPortalUrlText = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedPortalUrl(true);
+      window.setTimeout(() => setCopiedPortalUrl(false), 1600);
+    } catch {
+      setStatusNote("Copy failed — please select and copy manually.");
+    }
+  };
+
   const startNewComplaintSession = (opts?: {
     preserveScreen?: boolean;
     preserveCapture?: boolean;
@@ -2243,6 +2565,7 @@ export default function App() {
 
     if (!opts?.preserveScreen) {
       screenRef.current = "chat";
+      setNavDirection("back");
       setScreen("chat");
     }
     setOrbState("idle");
@@ -2269,6 +2592,9 @@ export default function App() {
     skippedFieldsRef.current = [];
     setAnalysis(null);
     setShowDeptPicker(false);
+    setShowPetitionPreview(false);
+    setShowAllPortalFields(false);
+    setCopiedPortalUrl(false);
     setPdfDownloaded(false);
     setSheetOpen(false);
     setStatusNote(null);
@@ -2283,6 +2609,11 @@ export default function App() {
   };
 
   const navigateToScreen = (target: ScreenMode) => {
+    const screenOrder: Record<ScreenMode, number> = { chat: 0, form: 1, actions: 2 };
+    const prevRank = screenOrder[screenRef.current] ?? 0;
+    const nextRank = screenOrder[target] ?? 0;
+    setNavDirection(nextRank >= prevRank ? "forward" : "back");
+
     const leavingSubscreenToChat =
       (screenRef.current === "form" || screenRef.current === "actions") && target === "chat";
     screenRef.current = target;
@@ -2304,7 +2635,7 @@ export default function App() {
     analysis?.department ||
     activeDepartment;
 
-  // Merge base form fields + department-specific required fields + any additional extracted keys
+  // Merge base form fields + department-specific required fields + normalized extracted keys (no aliases/internal keys)
   const formFieldsList: RequiredFieldDef[] = [];
   const seenFormKeys = new Set<string>();
   for (const f of BASE_FORM_FIELDS) {
@@ -2312,13 +2643,14 @@ export default function App() {
     formFieldsList.push(f);
   }
   for (const rf of activeFullDept?.required_fields || []) {
-    if (!seenFormKeys.has(rf.key)) {
-      seenFormKeys.add(rf.key);
-      formFieldsList.push(rf);
+    const canonicalKey = FACT_KEY_ALIASES[rf.key] || rf.key;
+    if (!seenFormKeys.has(canonicalKey) && !INTERNAL_FACT_KEYS.has(canonicalKey) && !canonicalKey.startsWith("_")) {
+      seenFormKeys.add(canonicalKey);
+      formFieldsList.push({ ...rf, key: canonicalKey });
     }
   }
-  for (const k of Object.keys(knownFacts)) {
-    if (!seenFormKeys.has(k)) {
+  for (const k of Object.keys(normalizedSavedFacts)) {
+    if (!seenFormKeys.has(k) && !INTERNAL_FACT_KEYS.has(k) && !k.startsWith("_")) {
       seenFormKeys.add(k);
       formFieldsList.push({
         key: k,
@@ -2342,9 +2674,56 @@ export default function App() {
     activeFullDept?.helpline?.label || fallbackHelpline.label;
 
   const summaryEnText =
-    analysis && (analysis.language !== "en-IN" || analysis.spoken_summary_en)
-      ? buildEnglishSummaryFallback(analysis, knownFacts)
+    analysis && analysis.language !== "en-IN"
+      ? buildEnglishSummaryFallback(analysis, normalizedSavedFacts)
       : null;
+
+  const portalVerificationStatus =
+    analysis?.portal_kit.portal_verification_status ||
+    analysis?.authority_resolution?.verification_status ||
+    analysis?.department.verification_status ||
+    "verified_umbrella_only";
+  const isPortalUnverified = portalVerificationStatus === "unverified";
+  const candidatePortalUrl =
+    analysis?.portal_kit.portal_url ||
+    analysis?.authority_resolution?.official_portal_url ||
+    analysis?.authority_resolution?.selected_authority?.official_portal_url ||
+    analysis?.department.portal_url ||
+    (analysis && !isPortalUnverified
+      ? VERIFIED_PORTAL_URL_BY_DEPT[analysis.department.id] || ""
+      : "") ||
+    "";
+  const resolvedPortalUrl =
+    isPortalUnverified && !candidatePortalUrl ? null : candidatePortalUrl || CPGRAMS_FALLBACK_URL;
+  const resolvedPortalDisplayUrl = resolvedPortalUrl || CPGRAMS_FALLBACK_URL;
+  const portalVerificationBadge =
+    portalVerificationStatus === "verified"
+      ? "Verified Official Portal"
+      : portalVerificationStatus === "verified_umbrella_only"
+      ? "Central/State Umbrella Portal"
+      : "Local Authority Verification Needed";
+
+  const allCopyFields = analysis?.portal_kit.copy_fields || [];
+  const indexedCopyFields = allCopyFields.map((field, origIdx) => ({ field, origIdx }));
+  const isEssentialCopyField = (label: string) => {
+    const low = label.toLowerCase();
+    return low.includes("subject") || low.includes("description");
+  };
+  const matchedEssentialFields = indexedCopyFields.filter((x) =>
+    isEssentialCopyField(x.field.label)
+  );
+  const essentialCopyFields =
+    matchedEssentialFields.length > 0 ? matchedEssentialFields : indexedCopyFields;
+  const extraCopyFields =
+    matchedEssentialFields.length > 0
+      ? indexedCopyFields.filter((x) => !isEssentialCopyField(x.field.label))
+      : [];
+
+  const activeThinkingStages = thinkingIsAudio ? THINKING_STAGES_AUDIO : THINKING_STAGES_TEXT;
+  const activeThinkingLabel =
+    activeThinkingStages[thinkingStageIdx % activeThinkingStages.length];
+  const transitionClass =
+    navDirection === "back" ? "screen-transition-back" : "screen-transition-forward";
 
   return (
     <div className="app-shell">
@@ -2357,12 +2736,12 @@ export default function App() {
           title="New Session"
           onClick={resetSession}
         >
-          =
+          <IconNewSession size={17} />
         </button>
 
         <div className="top-status-pill" aria-live="polite">
           {detectedLang && <span className="status-dot" />}
-          <span>{detectedHeaderLabel}</span>
+          <span className="top-status-text">{detectedHeaderLabel}</span>
         </div>
 
         <div className="top-right-group">
@@ -2378,7 +2757,8 @@ export default function App() {
             }}
             title="Open Auto-Filled Form"
           >
-            📄 {savedFactsCount > 0 ? `${savedFactsCount} saved` : "Form"}
+            <IconDocument size={14} />
+            <span>{savedFactsCount > 0 ? `${savedFactsCount} saved` : "Form"}</span>
           </button>
 
           <button
@@ -2395,7 +2775,7 @@ export default function App() {
               }
             }}
           >
-            {isMuted ? "🔇" : "🔊"}
+            {isMuted ? <IconVolumeOff size={16} /> : <IconVolumeOn size={16} />}
           </button>
 
           <button
@@ -2404,7 +2784,7 @@ export default function App() {
             aria-label="Menu and Quick Samples"
             onClick={() => setSheetOpen(true)}
           >
-            ⋯
+            <IconMoreDots size={18} />
           </button>
         </div>
       </header>
@@ -2412,15 +2792,20 @@ export default function App() {
       {statusNote && (
         <div className="status-toast" role="status" aria-live="polite">
           <span>{statusNote}</span>
-          <button type="button" className="toast-close" onClick={() => setStatusNote(null)}>
-            ✕
+          <button
+            type="button"
+            className="toast-close"
+            aria-label="Dismiss message"
+            onClick={() => setStatusNote(null)}
+          >
+            <IconClose size={14} />
           </button>
         </div>
       )}
 
       {/* SCREEN 1: Voice Interaction Interface */}
       {screen === "chat" && (
-        <main className="chat-screen">
+        <main key={`chat-${navDirection}`} className={`chat-screen ${transitionClass}`}>
           <div className="editorial-stream" role="log" aria-live="polite">
             {conversationFeed.length === 0 ? (
               <div className="empty-editorial">
@@ -2460,7 +2845,10 @@ export default function App() {
                   <article key={turn.id} className="msg-agent-editorial">
                     {/* (a) Empathetic response + legal guidance in User's Language + English */}
                     {(viewMode === "both" || viewMode === "local" || !turn.textEn) && (
-                      <p className="agent-local-text">{visibleLocal}</p>
+                      <p className="agent-local-text">
+                        {visibleLocal}
+                        {isStreaming && <span className="stream-cursor" aria-hidden="true" />}
+                      </p>
                     )}
                     {!isStreaming &&
                       turn.textEn &&
@@ -2468,12 +2856,15 @@ export default function App() {
                         <p className="agent-en-text">{turn.textEn}</p>
                       )}
 
-                    {/* (b) Animated inline "Saved to Form" micro-chips */}
+                    {/* (b) Animated inline "Saved to Form" micro-chips for newly captured facts on this turn */}
                     {!isStreaming && turn.savedChips && turn.savedChips.length > 0 && (
                       <div className="saved-chips-row">
                         {turn.savedChips.map((chip, idx) => (
                           <span key={idx} className="saved-micro-chip">
-                            ✓ {chip.label}: {chip.value}
+                            <IconCheck size={12} />
+                            <span>
+                              {chip.label}: {chip.value}
+                            </span>
                           </span>
                         ))}
                       </div>
@@ -2506,14 +2897,25 @@ export default function App() {
                             )
                           }
                         >
-                          🔊 Replay
+                          <IconVolumeOn size={13} />
+                          <span>Replay</span>
                         </button>
                         <button
                           type="button"
                           className="micro-action-btn"
                           onClick={() => copyText(copyPayload, turn.id, true)}
                         >
-                          {copiedTurnId === turn.id ? "✓ Copied" : "📋 Copy"}
+                          {copiedTurnId === turn.id ? (
+                            <>
+                              <IconCheck size={13} />
+                              <span>Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <IconCopy size={13} />
+                              <span>Copy</span>
+                            </>
+                          )}
                         </button>
                         {turn.textEn && (
                           <button
@@ -2528,7 +2930,8 @@ export default function App() {
                               })
                             }
                           >
-                            🌐 {viewMode === "both" ? "EN/Local" : viewMode.toUpperCase()}
+                            <IconGlobe size={13} />
+                            <span>{viewMode === "both" ? "EN/Local" : viewMode.toUpperCase()}</span>
                           </button>
                         )}
                       </div>
@@ -2556,13 +2959,15 @@ export default function App() {
             )}
 
             {orbState === "thinking" && (
-              <div className="thinking-row" aria-live="polite">
-                <span className="thinking-dots">
-                  <i />
-                  <i />
-                  <i />
-                </span>
-                <span>Understanding issue &amp; legal route...</span>
+              <div className="thinking-skeleton-card" aria-live="polite">
+                <div className="thinking-stage-head">
+                  <span className="thinking-amber-dot" />
+                  <span>{activeThinkingLabel}</span>
+                </div>
+                <div className="skeleton-lines" aria-hidden="true">
+                  <span className="skeleton-line w-85" />
+                  <span className="skeleton-line w-60" />
+                </div>
               </div>
             )}
 
@@ -2571,9 +2976,11 @@ export default function App() {
 
           {/* Pinned Bottom Voice Dock */}
           <div className="voice-dock-wrap">
-            {analysis && (
-              <div className="live-transcript-pill">
-                <span>Draft ready ({activeFullDept?.short_title || analysis.department.short_title}) · </span>
+            {analysis && orbState !== "listening" && (
+              <div className="live-transcript-pill draft-ready-pill">
+                <span className="draft-ready-label">
+                  Draft ready ({activeFullDept?.short_title || analysis.department.short_title})
+                </span>
                 <button
                   type="button"
                   className="micro-action-btn"
@@ -2581,20 +2988,28 @@ export default function App() {
                 >
                   View Form
                 </button>
-                <span> · </span>
                 <button
                   type="button"
                   className="micro-action-btn"
                   onClick={() => startNewComplaintSession()}
                 >
-                  ＋ New Complaint
+                  <IconPlus size={12} />
+                  <span>New</span>
                 </button>
               </div>
             )}
 
             {(liveSpeechCaption || orbState === "listening") && (
-              <div className="live-transcript-pill" aria-live="polite">
-                {liveSpeechCaption || "Listening... speak naturally in your language"}
+              <div
+                className={`live-transcript-pill ${
+                  orbState === "listening" ? "listening-live" : ""
+                }`}
+                aria-live="polite"
+              >
+                {orbState === "listening" && <span className="rec-live-dot" aria-hidden="true" />}
+                <span>
+                  {liveSpeechCaption || "Listening... speak naturally in your language"}
+                </span>
               </div>
             )}
 
@@ -2606,7 +3021,7 @@ export default function App() {
                 title="Samples & Type"
                 onClick={() => setSheetOpen(true)}
               >
-                +
+                <IconPlus size={19} />
               </button>
 
               <button
@@ -2616,34 +3031,63 @@ export default function App() {
                 title="View Form"
                 onClick={() => void handleEndVoiceToForm()}
               >
-                📄
+                <IconDocument size={18} />
               </button>
 
-              <button
-                type="button"
-                className={`aurora-orb ${orbState}`}
-                style={
-                  orbState === "listening" && micLevel > 0.04
-                    ? {
-                        transform: `scale(${(1 + micLevel * 0.14).toFixed(3)})`,
-                      }
-                    : undefined
-                }
-                disabled={orbState === "thinking"}
-                onClick={handleOrbTap}
-                aria-label={`Voice orb (${orbState})`}
-              >
-                <span className="aurora-core" />
-                <span className="aurora-state-text">
-                  {orbState === "speaking"
-                    ? "Speaking"
-                    : orbState === "listening"
-                    ? "Listening"
-                    : orbState === "thinking"
-                    ? "Thinking"
-                    : "Speak"}
-                </span>
-              </button>
+              <div className="orb-stage">
+                {orbState === "listening" && (
+                  <>
+                    <span className="orb-pulse-ring ring-1" aria-hidden="true" />
+                    <span className="orb-pulse-ring ring-2" aria-hidden="true" />
+                  </>
+                )}
+                {orbState === "thinking" && (
+                  <span className="orb-conic-halo" aria-hidden="true" />
+                )}
+                <button
+                  type="button"
+                  className={`aurora-orb ${orbState}`}
+                  style={
+                    orbState === "listening" && micLevel > 0.04
+                      ? {
+                          transform: `scale(${(1 + micLevel * 0.11).toFixed(3)})`,
+                        }
+                      : undefined
+                  }
+                  disabled={orbState === "thinking"}
+                  onClick={handleOrbTap}
+                  aria-label={`Voice orb (${orbState})`}
+                >
+                  {orbState === "listening" ? (
+                    <span className="orb-eq-bars" aria-hidden="true">
+                      {EQ_BAR_WEIGHTS.map((weight, i) => {
+                        const heightPx = Math.min(
+                          24,
+                          Math.max(5, Math.round(5 + micLevel * 28 * weight))
+                        );
+                        return (
+                          <span
+                            key={i}
+                            className="orb-eq-bar"
+                            style={{ height: `${heightPx}px` }}
+                          />
+                        );
+                      })}
+                    </span>
+                  ) : (
+                    <span className="aurora-core" />
+                  )}
+                  <span className="aurora-state-text">
+                    {orbState === "speaking"
+                      ? "Speaking"
+                      : orbState === "listening"
+                      ? "Listening"
+                      : orbState === "thinking"
+                      ? "Thinking"
+                      : "Speak"}
+                  </span>
+                </button>
+              </div>
 
               <button
                 type="button"
@@ -2665,7 +3109,7 @@ export default function App() {
                   }
                 }}
               >
-                {orbState === "listening" ? "⏹" : "🎙️"}
+                {orbState === "listening" ? <IconStop size={15} /> : <IconMic size={18} />}
               </button>
 
               <button
@@ -2675,7 +3119,7 @@ export default function App() {
                 title="Open Form View"
                 onClick={() => void handleEndVoiceToForm()}
               >
-                ✕
+                <IconClose size={17} />
               </button>
             </div>
           </div>
@@ -2684,10 +3128,11 @@ export default function App() {
 
       {/* SCREEN 2: In-Detail Auto-Filled Form View */}
       {screen === "form" && (
-        <main className="subscreen-scroll slide-in">
+        <main key={`form-${navDirection}`} className={`subscreen-scroll ${transitionClass}`}>
           <div className="subscreen-nav">
             <button type="button" className="btn-back" onClick={() => navigateToScreen("chat")}>
-              ← Back to Voice
+              <IconArrowLeft size={14} />
+              <span>Back to Voice</span>
             </button>
             <span className="subscreen-title">Auto-Filled Form</span>
           </div>
@@ -2699,13 +3144,18 @@ export default function App() {
                 Speak your problem on the Voice screen or pick a sample case so NyayaDoot can
                 auto-fill your legal petition.
               </p>
-              <button type="button" className="btn-solid-dark" onClick={() => navigateToScreen("chat")}>
-                🎙️ Back to Voice Interaction
+              <button
+                type="button"
+                className="btn-solid-dark btn-icon-label"
+                onClick={() => navigateToScreen("chat")}
+              >
+                <IconMic size={16} />
+                <span>Back to Voice Interaction</span>
               </button>
             </section>
           ) : (
             <>
-              {/* 1. Bilingual Spoken Summary Banner */}
+              {/* 1. Bilingual Spoken Summary Banner (plain-language confirmation only) */}
               <section className="panel summary-banner">
                 <div className="panel-head">
                   <h3>Spoken Summary</h3>
@@ -2721,7 +3171,8 @@ export default function App() {
                       )
                     }
                   >
-                    🔊 Listen / Replay
+                    <IconVolumeOn size={14} />
+                    <span>Listen / Replay</span>
                   </button>
                 </div>
                 <p className="summary-local">{analysis.spoken_summary}</p>
@@ -2745,7 +3196,10 @@ export default function App() {
 
                 {analysis.portal_kit.urgent_banner && (
                   <div className={`alert-strip ${analysis.portal_kit.urgent_banner.level}`}>
-                    <strong>{analysis.portal_kit.urgent_banner.title}</strong>
+                    <div className="alert-head-row">
+                      <IconAlertTriangle size={15} />
+                      <strong>{analysis.portal_kit.urgent_banner.title}</strong>
+                    </div>
                     <p>{analysis.portal_kit.urgent_banner.message}</p>
                   </div>
                 )}
@@ -2756,7 +3210,9 @@ export default function App() {
                       <span className="meta-label">Complaint Classification (Domain › Category)</span>
                       <strong>
                         {analysis.classification.domain_name} › {analysis.classification.category_name}
-                        {analysis.classification.issue_type_name ? ` (${analysis.classification.issue_type_name})` : ""}
+                        {analysis.classification.issue_type_name
+                          ? ` (${analysis.classification.issue_type_name})`
+                          : ""}
                       </strong>
                     </div>
                   )}
@@ -2766,17 +3222,44 @@ export default function App() {
                   </div>
                   <div>
                     <span className="meta-label">Target Portal</span>
-                    <span>
-                      {analysis.department.portal}
-                      {analysis.portal_kit.verification_label ? ` · ${analysis.portal_kit.verification_label}` : ""}
-                    </span>
+                    <span>{analysis.department.portal}</span>
+                    <div className="route-portal-chip-row">
+                      <a
+                        href={resolvedPortalDisplayUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className={`route-portal-chip ${isPortalUnverified && !candidatePortalUrl ? "fallback" : ""}`}
+                      >
+                        <IconLock size={12} />
+                        <span>
+                          {isPortalUnverified && !candidatePortalUrl
+                            ? "CPGRAMS Fallback (pgportal.gov.in)"
+                            : resolvedPortalDisplayUrl.replace(/^https?:\/\//, "").replace(/\/$/, "")}
+                        </span>
+                        <IconExternalLink size={11} />
+                      </a>
+                      <span
+                        className={`portal-badge ${
+                          portalVerificationStatus === "verified"
+                            ? "verified"
+                            : portalVerificationStatus === "verified_umbrella_only"
+                            ? "umbrella"
+                            : "unverified"
+                        }`}
+                      >
+                        {portalVerificationBadge}
+                      </span>
+                    </div>
                   </div>
                   <div>
                     <span className="meta-label">Expected SLA</span>
-                    <span>{analysis.portal_kit.sla_days} days</span>
+                    <span>
+                      {analysis.portal_kit.sla_days}{" "}
+                      {analysis.portal_kit.sla_days === 1 ? "day" : "days"}
+                    </span>
                   </div>
                   <div>
-                    <span className="meta-label">Classification vs Authority Confidence</span>
+                    <span className="meta-label">Classification / Authority</span>
                     <span>
                       {Math.round(analysis.confidence * 100)}%
                       {typeof analysis.authority_resolution?.authority_confidence === "number"
@@ -2784,7 +3267,9 @@ export default function App() {
                         : ""}
                     </span>
                   </div>
-                  {(analysis.jurisdiction?.state || analysis.jurisdiction?.municipality || analysis.jurisdiction?.ward) && (
+                  {(analysis.jurisdiction?.state ||
+                    analysis.jurisdiction?.municipality ||
+                    analysis.jurisdiction?.ward) && (
                     <div className="route-span">
                       <span className="meta-label">Parsed Jurisdiction</span>
                       <span>
@@ -2826,7 +3311,7 @@ export default function App() {
                           name: c.name,
                           short_title: c.short_title,
                           portal: c.portal,
-                          portal_url: "",
+                          portal_url: c.portal_url || VERIFIED_PORTAL_URL_BY_DEPT[c.id] || "",
                           escalation_authority: "",
                           sla_days: 30,
                         }))
@@ -2874,13 +3359,18 @@ export default function App() {
 
                 <div className="form-fields-stack">
                   {formFieldsList.map((f) => {
-                    const val = knownFacts[f.key] || "";
+                    const val = normalizedSavedFacts[f.key] || "";
                     const isFieldRec = formFieldListening === f.key;
                     return (
                       <div key={f.key} className="form-field-row">
                         <div className="form-field-label-bar">
                           <label htmlFor={`form-${f.key}`}>{f.label}</label>
-                          {val.trim() && <span className="auto-tag">✓ Auto-filled</span>}
+                          {val.trim() && (
+                            <span className="auto-tag">
+                              <IconCheck size={12} />
+                              <span>Auto-filled</span>
+                            </span>
+                          )}
                         </div>
                         <div className="form-input-with-mic">
                           <input
@@ -2890,7 +3380,8 @@ export default function App() {
                             onChange={(e) => {
                               const nextVal = e.target.value;
                               setKnownFacts((prev) => {
-                                const next = { ...prev, [f.key]: nextVal };
+                                const cleaned = normalizeKnownFacts(prev);
+                                const next = { ...cleaned, [f.key]: nextVal };
                                 knownFactsRef.current = next;
                                 return next;
                               });
@@ -2908,7 +3399,7 @@ export default function App() {
                               }
                             }}
                           >
-                            {isFieldRec ? "⏹" : "🎙️"}
+                            {isFieldRec ? <IconStop size={14} /> : <IconMic size={16} />}
                           </button>
                         </div>
                       </div>
@@ -2917,50 +3408,84 @@ export default function App() {
                 </div>
               </section>
 
-              {/* 4. Full Legal Petition Preview */}
+              {/* 4. Expandable Legal Petition Preview (compact clauses always visible, full prose collapsed by default) */}
               <section className="panel">
-                <h3>Full Legal Petition Preview</h3>
-                <div className="petition-box">
+                <div className="panel-head">
+                  <h3>Full Legal Petition Preview</h3>
+                  <button
+                    type="button"
+                    className="btn-pill-soft petition-toggle-btn"
+                    aria-expanded={showPetitionPreview}
+                    onClick={() => setShowPetitionPreview((prev) => !prev)}
+                  >
+                    <span>{showPetitionPreview ? "Hide Petition" : "Expand Petition"}</span>
+                    <IconChevronDown
+                      size={14}
+                      className={`petition-chevron ${showPetitionPreview ? "open" : ""}`}
+                    />
+                  </button>
+                </div>
+
+                <div className="petition-clauses-preview">
                   <p>
                     <strong>To:</strong> {analysis.formal_complaint.addressee}
                   </p>
                   <p>
                     <strong>Subject:</strong> {analysis.formal_complaint.subject}
                   </p>
-                  <p>
-                    <strong>Statement of Facts:</strong>{" "}
-                    {analysis.formal_complaint.statement_of_facts}
-                  </p>
-                  <p>
-                    <strong>Relief Sought:</strong> {analysis.formal_complaint.relief_sought}
-                  </p>
+                  <div className="petition-clauses-meta">
+                    <span className="clause-count-pill">
+                      {analysis.verified_statutes.length} Verified Statutes
+                    </span>
+                    <span className="clause-count-pill">
+                      {analysis.formal_complaint.attachments.length} Attachments
+                    </span>
+                  </div>
                 </div>
 
-                <h4>Verified Statutory Provisions</h4>
-                <ul className="legal-ul">
-                  {analysis.verified_statutes.map((s) => (
-                    <li key={s.id}>
-                      <strong>{s.act}</strong> ({s.section}) — <span>{s.verified_source}</span>
-                    </li>
-                  ))}
-                </ul>
+                {showPetitionPreview && (
+                  <div className="petition-expand-body">
+                    <div className="petition-box">
+                      <p>
+                        <strong>Statement of Facts:</strong>{" "}
+                        {analysis.formal_complaint.statement_of_facts}
+                      </p>
+                      <p>
+                        <strong>Relief Sought:</strong> {analysis.formal_complaint.relief_sought}
+                      </p>
+                    </div>
 
-                <h4>Supporting Attachments Checklist</h4>
-                <ul className="checklist-ul">
-                  {analysis.formal_complaint.attachments.map((att, idx) => (
-                    <li key={idx}>☐ {att}</li>
-                  ))}
-                </ul>
+                    <h4>Verified Statutory Provisions</h4>
+                    <ul className="legal-ul">
+                      {analysis.verified_statutes.map((s) => (
+                        <li key={s.id}>
+                          <strong>{s.act}</strong> ({s.section}) — <span>{s.verified_source}</span>
+                        </li>
+                      ))}
+                    </ul>
+
+                    <h4>Supporting Attachments Checklist</h4>
+                    <ul className="checklist-ul">
+                      {analysis.formal_complaint.attachments.map((att, idx) => (
+                        <li key={idx} className="checklist-item">
+                          <IconSquare size={14} />
+                          <span>{att}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </section>
 
               <div className="sticky-cta-bar">
                 <button
                   type="button"
-                  className="btn-solid-dark btn-full"
+                  className="btn-indigo-solid btn-full"
                   disabled={syncingForm}
                   onClick={() => void handleConfirmFormToActions()}
                 >
-                  {syncingForm ? "Updating Draft..." : "Confirm & Proceed to Actions →"}
+                  <span>{syncingForm ? "Updating Draft..." : "Confirm & Proceed to Actions"}</span>
+                  <IconArrowRight size={16} />
                 </button>
               </div>
             </>
@@ -2970,10 +3495,11 @@ export default function App() {
 
       {/* SCREEN 3: Final Action Hub */}
       {screen === "actions" && analysis && (
-        <main className="subscreen-scroll slide-in">
+        <main key={`actions-${navDirection}`} className={`subscreen-scroll ${transitionClass}`}>
           <div className="subscreen-nav">
             <button type="button" className="btn-back" onClick={() => navigateToScreen("form")}>
-              ← Edit Form Details
+              <IconArrowLeft size={14} />
+              <span>Edit Form Details</span>
             </button>
             <span className="subscreen-title">Final Action Hub</span>
           </div>
@@ -2995,29 +3521,81 @@ export default function App() {
                 disabled={downloadingPdf}
                 onClick={downloadPdf}
               >
-                {downloadingPdf
-                  ? "Generating PDF..."
-                  : pdfDownloaded
-                  ? "✓ Downloaded — Download Again"
-                  : "📄 Download Form (PDF)"}
+                {downloadingPdf ? (
+                  <span>Generating PDF...</span>
+                ) : pdfDownloaded ? (
+                  <>
+                    <IconCheck size={16} />
+                    <span>Downloaded — Download Again</span>
+                  </>
+                ) : (
+                  <>
+                    <IconDownload size={16} />
+                    <span>Download Form (PDF)</span>
+                  </>
+                )}
               </button>
             </div>
 
             {/* 2. Official Website / Submission Verification */}
-            <div className="hub-card">
+            <div className="hub-card hub-portal">
               <div className="hub-card-info">
-                <span className="hub-step-tag">
-                  Action 2 · {analysis.portal_kit.verification_label || "Official Portal"}
-                </span>
+                <div className="hub-card-top">
+                  <span className="hub-step-tag">Action 2 · Official Portal</span>
+                  <span
+                    className={`portal-badge ${
+                      portalVerificationStatus === "verified"
+                        ? "verified"
+                        : portalVerificationStatus === "verified_umbrella_only"
+                        ? "umbrella"
+                        : "unverified"
+                    }`}
+                  >
+                    {isPortalUnverified && !candidatePortalUrl ? (
+                      <IconAlertTriangle size={12} />
+                    ) : (
+                      <IconShieldCheck size={12} />
+                    )}
+                    <span>{portalVerificationBadge}</span>
+                  </span>
+                </div>
                 <h2>
-                  {analysis.portal_kit.portal_url &&
-                  analysis.portal_kit.portal_verification_status !== "unverified"
-                    ? "Open Official Website"
+                  {!isPortalUnverified || candidatePortalUrl
+                    ? analysis.portal_kit.target_portal
                     : "Verify Local Submission Channel"}
                 </h2>
                 <p>
-                  {analysis.portal_kit.target_portal} · SLA {analysis.portal_kit.sla_days} days
+                  {!isPortalUnverified || candidatePortalUrl
+                    ? `Expected SLA ${analysis.portal_kit.sla_days} ${
+                        analysis.portal_kit.sla_days === 1 ? "day" : "days"
+                      }`
+                    : `${analysis.portal_kit.target_portal} · SLA ${
+                        analysis.portal_kit.sla_days
+                      } ${analysis.portal_kit.sla_days === 1 ? "day" : "days"}`}
                 </p>
+
+                <div className="portal-url-bar">
+                  <IconLock size={14} className="portal-lock-icon" />
+                  <span className="portal-url-text">{resolvedPortalDisplayUrl}</span>
+                  <button
+                    type="button"
+                    className="portal-copy-url-btn"
+                    onClick={() => void copyPortalUrlText(resolvedPortalDisplayUrl)}
+                  >
+                    {copiedPortalUrl ? (
+                      <>
+                        <IconCheck size={12} />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <IconCopy size={12} />
+                        <span>Copy URL</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
                 {analysis.portal_kit.submission_instructions &&
                   analysis.portal_kit.submission_instructions.length > 0 && (
                     <ul className="legal-ul" style={{ marginTop: "8px" }}>
@@ -3027,40 +3605,60 @@ export default function App() {
                     </ul>
                   )}
               </div>
-              {analysis.portal_kit.portal_url &&
-              analysis.portal_kit.portal_verification_status !== "unverified" ? (
+
+              {!isPortalUnverified || candidatePortalUrl ? (
                 <a
-                  href={analysis.portal_kit.portal_url}
+                  href={resolvedPortalDisplayUrl}
                   target="_blank"
                   rel="noreferrer"
                   className="btn-teal-solid btn-full"
                 >
-                  🌐 Open Official Website ↗
+                  <IconGlobe size={16} />
+                  <span>Open Official Website</span>
+                  <IconExternalLink size={14} />
                 </a>
               ) : (
-                <div className="alert-strip warning">
-                  <strong>Official Portal Unverified</strong>
-                  <p>
-                    No single official URL is pre-verified for this local body. Please verify your state or municipal website before submitting.
-                  </p>
-                </div>
+                <>
+                  <div className="alert-strip warning" style={{ marginBottom: 0 }}>
+                    <div className="alert-head-row">
+                      <IconAlertTriangle size={15} />
+                      <strong>Local Authority Portal Verification Notice</strong>
+                    </div>
+                    <p>
+                      No single municipal or local portal URL is pre-verified for this body. Verify
+                      your local official website before filing, or escalate via the national
+                      umbrella portal below.
+                    </p>
+                  </div>
+                  <a
+                    href={CPGRAMS_FALLBACK_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn-teal-outline btn-full"
+                  >
+                    <IconGlobe size={16} />
+                    <span>Open CPGRAMS National Portal (pgportal.gov.in)</span>
+                    <IconExternalLink size={14} />
+                  </a>
+                </>
               )}
             </div>
 
             {/* 3. Call Helpline */}
             <div className="hub-card hub-helpline">
               <div className="hub-card-info">
-                <span className="hub-step-tag">Action 3 · Direct Support</span>
+                <span className="hub-step-tag helpline-tag">Action 3 · Direct Support</span>
                 <h2>Call Helpline ({activeHelplineNumber})</h2>
                 <p>{activeHelplineLabel}</p>
               </div>
               <a href={`tel:${activeHelplineNumber}`} className="btn-helpline-solid btn-full">
-                📞 Call Helpline: {activeHelplineNumber}
+                <IconPhone size={16} />
+                <span>Call Helpline: {activeHelplineNumber}</span>
               </a>
             </div>
           </section>
 
-          {/* Copy-Ready Portal Kit */}
+          {/* Copy-Ready Portal Kit (essentials first, duplicated fields behind clean toggle) */}
           <section className="panel">
             <div className="panel-head">
               <h3>Copy-Ready Portal Kit</h3>
@@ -3069,26 +3667,85 @@ export default function App() {
               </span>
             </div>
 
-            {analysis.portal_kit.copy_fields.map((f, idx) => (
-              <div key={idx} className="portal-copy-item">
+            {essentialCopyFields.map(({ field, origIdx }) => (
+              <div key={origIdx} className="portal-copy-item">
                 <div className="portal-copy-head">
-                  <strong>{f.label}</strong>
+                  <strong>{field.label}</strong>
                   <button
                     type="button"
                     className="btn-pill-soft"
-                    onClick={() => copyText(f.value, idx, false)}
+                    onClick={() => copyText(field.value, origIdx, false)}
                   >
-                    {copiedIdx === idx ? "✓ Copied" : "Copy"}
+                    {copiedIdx === origIdx ? (
+                      <>
+                        <IconCheck size={12} />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <IconCopy size={12} />
+                        <span>Copy</span>
+                      </>
+                    )}
                   </button>
                 </div>
-                <div className="portal-copy-val">{f.value}</div>
+                <div className="portal-copy-val">{field.value}</div>
               </div>
             ))}
+
+            {extraCopyFields.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="portal-toggle-extra-btn"
+                  aria-expanded={showAllPortalFields}
+                  onClick={() => setShowAllPortalFields((prev) => !prev)}
+                >
+                  <span>
+                    {showAllPortalFields
+                      ? "Hide extra portal fields"
+                      : `Show all portal fields (${extraCopyFields.length})`}
+                  </span>
+                  <IconChevronDown
+                    size={14}
+                    className={`petition-chevron ${showAllPortalFields ? "open" : ""}`}
+                  />
+                </button>
+
+                {showAllPortalFields &&
+                  extraCopyFields.map(({ field, origIdx }) => (
+                    <div key={origIdx} className="portal-copy-item">
+                      <div className="portal-copy-head">
+                        <strong>{field.label}</strong>
+                        <button
+                          type="button"
+                          className="btn-pill-soft"
+                          onClick={() => copyText(field.value, origIdx, false)}
+                        >
+                          {copiedIdx === origIdx ? (
+                            <>
+                              <IconCheck size={12} />
+                              <span>Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <IconCopy size={12} />
+                              <span>Copy</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <div className="portal-copy-val">{field.value}</div>
+                    </div>
+                  ))}
+              </>
+            )}
           </section>
 
           <div className="footer-action-row">
             <button type="button" className="btn-outline" onClick={() => navigateToScreen("form")}>
-              ← Edit Form Details
+              <IconArrowLeft size={14} />
+              <span>Edit Form Details</span>
             </button>
             <button type="button" className="btn-solid-dark" onClick={resetSession}>
               Start New Session
@@ -3116,13 +3773,16 @@ export default function App() {
                 aria-label="Close sheet"
                 onClick={() => setSheetOpen(false)}
               >
-                ✕
+                <IconClose size={17} />
               </button>
             </div>
 
             <div className="wispr-toggle-row">
               <div className="wispr-toggle-copy">
-                <strong>⚡ Wispr Flow Dictation Mode</strong>
+                <strong className="wispr-title-row">
+                  <IconZap size={14} />
+                  <span>Wispr Flow Dictation Mode</span>
+                </strong>
                 <span>Skips server STT &amp; treats dictated text directly</span>
               </div>
               <button
@@ -3148,10 +3808,11 @@ export default function App() {
               />
               <button
                 type="submit"
-                className="btn-solid-dark btn-full"
+                className="btn-indigo-solid btn-full"
                 disabled={!typedInput.trim() || orbState === "thinking"}
               >
-                Send to NyayaDoot →
+                <span>Send to NyayaDoot</span>
+                <IconArrowRight size={15} />
               </button>
             </form>
 

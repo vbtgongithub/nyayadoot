@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from typing import Any
 
 import pytest
@@ -1086,3 +1087,123 @@ def test_sarvam_stt_strips_codec_parameters_from_webm_mime(
     assert len(captured_bodies) == 1
     assert b"Content-Type: audio/webm\r\n" in captured_bodies[0]
     assert b"codecs=opus" not in captured_bodies[0]
+
+
+def test_openrouter_key_filtered_from_openai_stt_and_health(
+    client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-or-v1-example-openrouter-key")
+    health = client.get("/api/health").json()
+    assert health["key_configured"] is False
+    assert health["active_stt_provider"] == "browser"
+    assert health["active_llm_provider"] == "local-verified-kb"
+
+    res = extractor.transcribe_audio_bytes(
+        audio_bytes=b"RIFF" + b"\x00" * 500,
+        filename="turn.webm",
+        content_type="audio/webm;codecs=opus",
+        language="auto",
+    )
+    assert res["ok"] is False
+    assert res["engine"] == "local-fallback"
+
+
+def test_stt_failover_handles_http_disconnect_silence_and_odia_groq(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.client
+
+    monkeypatch.setenv("SARVAM_API_KEY", "test-sarvam-key")
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+
+    seen_urls: list[str] = []
+    groq_bodies: list[bytes] = []
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    def _fake_urlopen(req: Any, timeout: float = 15) -> _FakeResp:
+        seen_urls.append(req.full_url)
+        if req.full_url.endswith("/speech-to-text"):
+            raise http.client.RemoteDisconnected("upstream closed socket")
+        if "groq.com" in req.full_url:
+            groq_bodies.append(req.data or b"")
+            return _FakeResp({"text": "ମୋର ପେନସନ ଆସୁନାହିଁ", "language": "or-IN"})
+        raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr(extractor.urllib.request, "urlopen", _fake_urlopen)
+    res = extractor.transcribe_audio_bytes(
+        audio_bytes=b"RIFF" + b"\x00" * 500,
+        filename="turn.webm",
+        content_type="audio/webm;codecs=opus",
+        language="or-IN",
+    )
+    assert res["ok"] is True
+    assert res["engine"] == "groq-whisper"
+    assert any(u.endswith("/speech-to-text") for u in seen_urls)
+    assert len(groq_bodies) == 1
+    assert b"Content-Type: audio/webm\r\n" in groq_bodies[0]
+    assert b'name="language"' not in groq_bodies[0]
+
+    # When configured providers return only non-speech markers / punctuation, report stt-empty-audio
+    monkeypatch.delenv("SARVAM_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+
+    def _fake_silence_urlopen(req: Any, timeout: float = 15) -> _FakeResp:
+        return _FakeResp(
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps({"transcript": "[Silence]", "detected_language": "en-IN"})}]}}
+                ]
+            }
+        )
+
+    monkeypatch.setattr(extractor.urllib.request, "urlopen", _fake_silence_urlopen)
+    silent_res = extractor.transcribe_audio_bytes(
+        audio_bytes=b"RIFF" + b"\x00" * 500,
+        filename="turn.webm",
+        content_type="audio/webm",
+        language="auto",
+    )
+    assert silent_res["ok"] is False
+    assert silent_res["engine"] == "stt-empty-audio"
+
+
+def test_local_env_loader_overrides_stale_os_keys_when_forced(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.app import main as main_mod
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "GEMINI_API_KEY=valid-dotenv-gemini-key\nOPENAI_API_KEY=your_openai_api_key_here\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GEMINI_API_KEY", "stale-os-gemini-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-or-v1-stale-openrouter")
+
+    fake_main_file = tmp_path / "backend" / "app" / "main.py"
+    fake_main_file.parent.mkdir(parents=True)
+    fake_main_file.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(main_mod, "__file__", str(fake_main_file))
+    monkeypatch.setattr(main_mod, "_ENV_FILE_MTIMES", {})
+    monkeypatch.setattr(main_mod, "_LOADED_ENV_KEYS", set())
+
+    changed = main_mod._load_local_env(force=True)
+    assert changed is True
+    assert os.environ.get("GEMINI_API_KEY") == "valid-dotenv-gemini-key"
+    assert "OPENAI_API_KEY" not in os.environ
